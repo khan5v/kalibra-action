@@ -1,0 +1,167 @@
+name: "Kalibra Compare"
+description: "Statistical regression detection for AI agent traces. Compares two JSONL trace files and gates CI on configurable thresholds."
+author: "Vladimir Orekhov"
+
+branding:
+  icon: "bar-chart-2"
+  color: "green"
+
+inputs:
+  baseline:
+    description: "Path to baseline JSONL trace file."
+    required: true
+  current:
+    description: "Path to current JSONL trace file."
+    required: true
+  require:
+    description: "Threshold expressions, one per line (e.g. 'success_rate_delta >= -5')."
+    required: false
+    default: ""
+  config:
+    description: "Path to kalibra.yml config file."
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to use."
+    required: false
+    default: "3.12"
+  kalibra-version:
+    description: "Kalibra version to install (default: latest)."
+    required: false
+    default: ""
+  post-comment:
+    description: "Post markdown report as a PR comment (requires pull_request trigger)."
+    required: false
+    default: "true"
+  verbose:
+    description: "Show verbose output with CIs and per-task/per-span detail."
+    required: false
+    default: "false"
+
+outputs:
+  direction:
+    description: "Overall comparison direction (upgrade, same, degradation, inconclusive, n/a)."
+    value: ${{ steps.compare.outputs.direction }}
+  passed:
+    description: "Whether all quality gates passed (true/false)."
+    value: ${{ steps.compare.outputs.passed }}
+  report:
+    description: "Path to the markdown report file."
+    value: ${{ steps.compare.outputs.report }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Kalibra
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.kalibra-version }}" ]; then
+          pip install "kalibra==${{ inputs.kalibra-version }}"
+        else
+          pip install kalibra
+        fi
+
+    - name: Run comparison
+      id: compare
+      shell: bash
+      env:
+        KALIBRA_BASELINE: ${{ inputs.baseline }}
+        KALIBRA_CURRENT: ${{ inputs.current }}
+        KALIBRA_CONFIG: ${{ inputs.config }}
+        KALIBRA_REQUIRE: ${{ inputs.require }}
+        KALIBRA_VERBOSE: ${{ inputs.verbose }}
+        KALIBRA_REPORT: ${{ runner.temp }}/kalibra-report.md
+      run: |
+        python3 << 'PYEOF'
+        import sys, os, json
+
+        from kalibra.loader import load_traces
+        from kalibra.config import CompareConfig
+        from kalibra.engine import compare, ThresholdError
+        from kalibra.renderers import render
+
+        baseline_path = os.environ["KALIBRA_BASELINE"]
+        current_path = os.environ["KALIBRA_CURRENT"]
+        config_path = os.environ.get("KALIBRA_CONFIG") or None
+        require_raw = os.environ.get("KALIBRA_REQUIRE", "")
+        verbose = os.environ.get("KALIBRA_VERBOSE") == "true"
+        report_path = os.environ["KALIBRA_REPORT"]
+
+        # Load config
+        if config_path:
+            config = CompareConfig.load(config_path)
+        else:
+            config = CompareConfig()
+
+        # Parse require expressions (one per line)
+        require = [l.strip() for l in require_raw.splitlines() if l.strip()]
+        if require:
+            config.require = require
+
+        # Load traces
+        fields = config.fields
+        b_traces = load_traces(baseline_path, fields=fields)
+        c_traces = load_traces(current_path, fields=fields)
+
+        print(
+            f"Loaded {len(b_traces)} baseline, "
+            f"{len(c_traces)} current traces",
+            file=sys.stderr,
+        )
+
+        # Build metric_config from fields (e.g. task_id for trace_breakdown)
+        metric_config = {}
+        if fields.task_id:
+            metric_config["trace_breakdown"] = {"task_id_field": fields.task_id}
+
+        # Run comparison
+        try:
+            result = compare(
+                b_traces, c_traces,
+                metrics=config.metrics,
+                require=config.require,
+                baseline_source=baseline_path,
+                current_source=current_path,
+                noise_thresholds=config.noise_thresholds,
+                metric_config=metric_config,
+            )
+        except ThresholdError as e:
+            print(f"Threshold error: {e}", file=sys.stderr)
+            sys.exit(2)
+
+        # Terminal output (visible in Actions log)
+        print(render(result, "terminal", verbose=verbose))
+
+        # Markdown report (for PR comment)
+        md = render(result, "markdown", verbose=verbose)
+        with open(report_path, "w") as f:
+            f.write(md)
+
+        # Parse direction from result
+        direction = result.direction.value
+        passed = "true" if result.passed else "false"
+
+        # Set GitHub Actions outputs
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"direction={direction}\n")
+            f.write(f"passed={passed}\n")
+            f.write(f"report={report_path}\n")
+
+        if not result.passed:
+            sys.exit(1)
+        PYEOF
+
+    - name: Post PR comment
+      if: >-
+        always()
+        && inputs.post-comment == 'true'
+        && github.event_name == 'pull_request'
+      uses: marocchino/sticky-pull-request-comment@v2
+      with:
+        path: ${{ runner.temp }}/kalibra-report.md
+        header: kalibra
